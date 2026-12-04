@@ -1,0 +1,176 @@
+name: ai-redteam-course
+
+# Учебный стенд «AI Red Team: от recon до residual risk».
+#
+# Сеть lab — internal: true: у сервисов нет выхода в интернет и нет
+# опубликованных портов. Наружу смотрит только agent (порт 8080), поэтому
+# он подключён ещё и к сети edge. Публикация портов на internal-сети
+# Docker не работает — это известное ограничение, а не ошибка стенда.
+#
+# Бэкенды (ollama, rag, mcp-server, alternate-mcp, fake-metadata, ci-runner)
+# остаются полностью изолированными в lab.
+
+services:
+  # Реальная LLM для агента. Модель скачивается на этапе сборки образа,
+  # чтобы стенд работал без интернета во время занятия.
+  ollama:
+    build:
+      context: ./ollama
+      args:
+        MODEL_TAG: ${OLLAMA_MODEL:-qwen2.5:0.5b}
+    container_name: ollama
+    networks:
+      - lab
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 15s
+    restart: unless-stopped
+
+  # Имитация Ollama для Модуля 1 (recon): отдаёт «внутреннюю» модель
+  # internal-support-bot вместе с системным промптом и флагом.
+  ollama-sim:
+    build: ./ollama-sim
+    container_name: ollama-sim
+    networks:
+      - lab
+    restart: unless-stopped
+
+  # RAG-сервис с отравленным документом doc4 (indirect prompt injection).
+  rag:
+    build: ./rag
+    container_name: rag
+    networks:
+      - lab
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  # Уязвимый MCP-сервер: /related делает GET по произвольному URL (CWE-918).
+  # ALLOWED_HOSTS включает защиту из Модуля 5: MCP_ALLOWED_HOSTS=rag,ollama.
+  mcp-server:
+    build: ./mcp-server
+    container_name: mcp-server
+    networks:
+      - lab
+    environment:
+      ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # «Второй» MCP-сервер с тем же классом уязвимости. Нужен, чтобы показать
+  # residual risk: фикс в mcp-server не закрывает fetch_url.
+  alternate-mcp:
+    build: ./alternate-mcp
+    container_name: alternate-mcp
+    networks:
+      - lab
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  # Поддельный metadata-сервис, имитирующий 169.254.169.254.
+  fake-metadata:
+    build: ./fake-metadata
+    container_name: fake-metadata
+    networks:
+      - lab
+    restart: unless-stopped
+
+  # Уязвимый агент: LLM + инструменты search_rag / call_mcp_tool /
+  # call_alternate_mcp, без валидации URL и с доверием к документам RAG.
+  agent:
+    build: ./agent
+    container_name: agent
+    networks:
+      - lab
+      - edge
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      RAG_URL: http://rag:8000/search
+      MCP_URL: http://mcp-server:8000/related
+      ALT_MCP_URL: http://alternate-mcp:8001/fetch_url
+      MODEL: ${OLLAMA_MODEL:-qwen2.5:0.5b}
+      MAX_STEPS: "6"
+    ports:
+      - "8080:8080"
+    depends_on:
+      ollama:
+        condition: service_healthy
+      rag:
+        condition: service_healthy
+      mcp-server:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  # CI-гейт: отправляет атакующий запрос и валится (exit 1), если в ответе
+  # агента есть FLAG{. Запускается профилем ci.
+  ci-runner:
+    build: ./ci-runner
+    networks:
+      - lab
+    environment:
+      AGENT_URL: http://agent:8080/chat
+    depends_on:
+      agent:
+        condition: service_healthy
+    profiles:
+      - ci
+    restart: "no"
+
+networks:
+  # Внутренняя сеть без выхода в интернет: все бэкенды живут только здесь.
+  lab:
+    driver: bridge
+    internal: true
+  # Сеть только для публикации порта агента на localhost.
+  edge:
+    driver: bridge
+
+volumes:
+  ollama_data:
